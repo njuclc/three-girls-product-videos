@@ -23,7 +23,7 @@ export interface UploadedMedia {
   type: "image" | "video";
   /** Shopify file GID (MediaImage / Video). Also the unique entry id. */
   fileId: string;
-  /** CDN url. Empty while a video is still transcoding. */
+  /** CDN url (videos: best mp4 up to 1080p). Empty while still transcoding. */
   url: string;
   /** Video poster / cover (video only). */
   poster?: string;
@@ -265,11 +265,11 @@ export async function refreshUploadedEntry(entry: UploadedMedia): Promise<boolea
   const r = await getVideoFileStatus(entry.fileId);
   if (
     r.status !== entry.status ||
-    (r.url && r.url !== entry.url) ||
+    (r.hdUrl && r.hdUrl !== entry.url) ||
     (r.poster && r.poster !== (entry.poster ?? ""))
   ) {
     entry.status = r.status;
-    if (r.url) entry.url = r.url;
+    if (r.hdUrl) entry.url = r.hdUrl;
     if (r.poster) entry.poster = r.poster;
     return true;
   }

@@ -28,7 +28,8 @@
       "videos": [
         {
           "fileId": "gid://shopify/Video/55889763336513", // Shopify Video 文件 GID（唯一标识）
-          "url": "https://cdn.shopify.com/videos/.../xxx.mp4", // 可直接 <video> 播放的 mp4 地址
+          "url": "https://cdn.shopify.com/videos/.../xxx.SD-480p.mp4", // 低清 mp4，供行内小预览
+          "hdUrl": "https://cdn.shopify.com/videos/.../xxx.HD-1080p.mp4", // 高清 mp4，供全屏播放
           "filename": "AD148-2.MOV",   // 原始上传文件名（展示用）
           "status": "READY",           // 转码状态：READY / PROCESSING / FAILED / UNKNOWN
           "poster": "https://cdn.shopify.com/.../xxx.thumbnail.0000000000.jpg" // 封面图 URL
@@ -55,7 +56,8 @@
 | `colors[*].variantId` | number \| null | 该颜色对应的 variant id |
 | `colors[*].videos` | array | 该颜色的视频条目列表 |
 | `videos[*].fileId` | string | Shopify Video 文件 GID，唯一标识 |
-| `videos[*].url` | string | 可直接播放的 mp4 地址；转码完成前可能为空 |
+| `videos[*].url` | string | 最低清晰度的 mp4（通常 480p），供行内小预览；转码完成前可能为空 |
+| `videos[*].hdUrl` | string | 不超过 1080p 的最高清 mp4，供全屏 / 大尺寸播放；老数据可能缺省，缺省时用 `url` |
 | `videos[*].filename` | string | 原始上传文件名，仅展示用 |
 | `videos[*].status` | string | `READY` / `PROCESSING` / `FAILED` / `UNKNOWN` |
 | `videos[*].poster` | string | 封面图 URL；个别老数据可能为空字符串 |

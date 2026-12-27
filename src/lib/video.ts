@@ -5,7 +5,10 @@ export const VIDEO_METAFIELD_KEY = "color_videos";
 
 export interface VideoEntry {
   fileId: string;
+  /** Smallest mp4 — played by the small inline previews. */
   url: string;
+  /** Best mp4 up to 1080p — played fullscreen. Missing on old entries. */
+  hdUrl?: string;
   filename: string;
   status: string;
   /** Poster / cover image URL (Shopify Video preview), filled in once available. */
@@ -158,15 +161,38 @@ export async function registerFile(resourceUrl: string, alt: string): Promise<st
   return id;
 }
 
-/** Query a Video file node for its status + best playable source url + poster. */
+interface VideoSource {
+  url: string;
+  format: string;
+  height: number;
+}
+
+/**
+ * Pick the mp4 renditions to store. Shopify returns `sources` in no useful
+ * order (480p often comes first), so they must be compared by height.
+ * hd = tallest up to 1080p; sd = shortest.
+ */
+export function pickVideoUrls(sources: VideoSource[]): { hdUrl: string; sdUrl: string } {
+  const mp4s = sources
+    .filter((s) => s.format === "mp4")
+    .sort((a, b) => a.height - b.height);
+  if (mp4s.length === 0) {
+    const url = sources[0]?.url ?? "";
+    return { hdUrl: url, sdUrl: url };
+  }
+  const hd = mp4s.filter((s) => s.height <= 1080).pop() ?? mp4s[0];
+  return { hdUrl: hd.url, sdUrl: mp4s[0].url };
+}
+
+/** Query a Video file node for its status + HD/SD mp4 urls + poster. */
 export async function getVideoFileStatus(
   fileId: string,
-): Promise<{ status: string; url: string; poster: string }> {
+): Promise<{ status: string; hdUrl: string; sdUrl: string; poster: string }> {
   const data = await adminGraphql<{
     node:
       | {
           fileStatus: string;
-          sources: { url: string; format: string }[];
+          sources: VideoSource[];
           preview: { image: { url: string } | null } | null;
         }
       | null;
@@ -176,7 +202,7 @@ export async function getVideoFileStatus(
         ... on Video {
           id
           fileStatus
-          sources { url format mimeType }
+          sources { url format height }
           preview { image { url } }
         }
       }
@@ -184,12 +210,10 @@ export async function getVideoFileStatus(
     { id: fileId },
   );
   const node = data.node;
-  if (!node) return { status: "UNKNOWN", url: "", poster: "" };
-  const sources = node.sources ?? [];
-  const mp4 = sources.find((s) => s.format === "mp4") ?? sources[0];
+  if (!node) return { status: "UNKNOWN", hdUrl: "", sdUrl: "", poster: "" };
   return {
     status: node.fileStatus ?? "UNKNOWN",
-    url: mp4?.url ?? "",
+    ...pickVideoUrls(node.sources ?? []),
     poster: node.preview?.image?.url ?? "",
   };
 }

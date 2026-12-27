@@ -29,17 +29,19 @@ export async function POST(req: Request) {
     let changed = false;
     for (const color of Object.keys(map.colors)) {
       for (const v of map.colors[color].videos) {
-        // Re-query while transcoding, or to backfill a missing url / poster
-        // (older entries predate poster support). FAILED is terminal — skip it.
-        if (v.status !== "FAILED" && (v.status !== "READY" || !v.url || !v.poster)) {
+        // Re-query while transcoding, or to backfill a missing url / hdUrl / poster
+        // (older entries predate hdUrl / poster support). FAILED is terminal — skip it.
+        if (v.status !== "FAILED" && (v.status !== "READY" || !v.url || !v.hdUrl || !v.poster)) {
           const result = await getVideoFileStatus(v.fileId);
           if (
             result.status !== v.status ||
-            (result.url && result.url !== v.url) ||
+            (result.sdUrl && result.sdUrl !== v.url) ||
+            (result.hdUrl && result.hdUrl !== v.hdUrl) ||
             (result.poster && result.poster !== v.poster)
           ) {
             v.status = result.status;
-            if (result.url) v.url = result.url;
+            if (result.sdUrl) v.url = result.sdUrl;
+            if (result.hdUrl) v.hdUrl = result.hdUrl;
             if (result.poster) v.poster = result.poster;
             changed = true;
           }

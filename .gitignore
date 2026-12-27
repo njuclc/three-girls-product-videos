@@ -40,3 +40,6 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# metafield backups written by scripts/upgrade-video-quality.mjs
+video-quality-backup-*.json

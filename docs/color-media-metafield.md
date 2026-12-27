@@ -70,7 +70,7 @@
 | `media[*].kind` | string | `upload`（工具上传的文件）或 `product_media`（产品 media 引用） |
 | `media[*].type` | string | `image` / `video`（`product_media` 理论上还可能出现 `external_video`、`model`，消费端遇到应跳过） |
 | `media[*].fileId` | string | kind=upload 时：Shopify 文件 GID，条目唯一标识 |
-| `media[*].url` | string | kind=upload 时：CDN 地址；视频转码完成前可能为空 |
+| `media[*].url` | string | kind=upload 时：CDN 地址，视频为不超过 1080p 的最高清 mp4；视频转码完成前可能为空 |
 | `media[*].poster` | string | kind=upload 且 type=video 时：封面图 URL |
 | `media[*].width` / `height` | number | kind=upload 且 type=image 时：原始尺寸（旧数据可能缺省） |
 | `media[*].filename` | string | 原始文件名，仅展示用 |

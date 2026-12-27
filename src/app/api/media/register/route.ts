@@ -115,7 +115,7 @@ export async function POST(req: Request) {
         try {
           const r = await getVideoFileStatus(fileId);
           status = r.status;
-          url = r.url;
+          url = r.hdUrl;
           poster = r.poster;
         } catch {
           // ignore; refresh later

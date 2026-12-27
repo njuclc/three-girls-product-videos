@@ -45,7 +45,7 @@ async function getVideoStatus(fileId) {
       node(id: $id) {
         ... on Video {
           fileStatus
-          sources { url format }
+          sources { url format height }
           preview { image { url } }
         }
       }
@@ -55,7 +55,10 @@ async function getVideoStatus(fileId) {
   const node = data.node;
   if (!node) return { status: "UNKNOWN", url: "", poster: "" };
   const sources = node.sources ?? [];
-  const mp4 = sources.find((s) => s.format === "mp4") ?? sources[0];
+  // Smallest mp4: `url` feeds the inline previews (see pickVideoUrls in src/lib/video.ts).
+  const mp4 =
+    sources.filter((s) => s.format === "mp4").sort((a, b) => a.height - b.height)[0] ??
+    sources[0];
   return {
     status: node.fileStatus ?? "UNKNOWN",
     url: mp4?.url ?? "",
