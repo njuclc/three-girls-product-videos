@@ -27,14 +27,7 @@ export default function LoginForm() {
 
   return (
     <main className="login-screen">
-      <div className="glow glow-a" aria-hidden />
-      <div className="glow glow-b" aria-hidden />
       <form className="card login" onSubmit={submit}>
-        <span className="brand-mark lg" aria-hidden>
-          <i />
-          <i />
-          <i />
-        </span>
         <h1>色卡工作台</h1>
         <p className="muted">输入访问密码以继续。</p>
         <input
@@ -42,6 +35,7 @@ export default function LoginForm() {
           value={password}
           onChange={(e) => setPassword(e.target.value)}
           placeholder="密码"
+          aria-label="访问密码"
           autoFocus
         />
         {error && <p className="error">{error}</p>}

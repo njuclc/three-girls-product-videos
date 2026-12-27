@@ -96,6 +96,9 @@ video in this tool only drops that color's reference and never deletes the file.
 
 - Colors are tabs, each showing what is set; the first tab is the default video
   list (`__default__`). The open product is kept in the URL (`?product=<id>`).
+- Drag a tile to reorder it: anywhere on the picture with a mouse, the ⠿ handle
+  on touch screens, Esc to cancel. The arrow buttons do the same from the
+  keyboard (`src/app/use-drag-order.ts`).
 - Every change is saved immediately and is live on the storefront. Removing an
   item asks for confirmation first.
 - Saves are sent one at a time: each one rewrites a whole metafield, so parallel

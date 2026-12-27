@@ -9,6 +9,7 @@ import {
   ProductMediaPicker,
   mediaEntryId,
   mediaToItem,
+  thumbSrc,
   videoToItem,
   type LibraryVideo,
   type MediaEntry,
@@ -50,7 +51,7 @@ const DEFAULT_TAB: SwatchColor = {
   imageSrc: null,
 };
 
-/** Above this many colors, the tabs scroll in a box and can be filtered. */
+/** Above this many colors, the color list can be searched and filtered. */
 const MANY_COLORS = 12;
 
 /* ---------- Requests ---------- */
@@ -701,8 +702,9 @@ export default function ConfigTool() {
   const colorName = isDefault ? "默认视频" : color.publicTitle;
   const videos = data?.videoMap.colors[color.publicTitle]?.videos ?? [];
   const media = data?.mediaMap.colors[color.publicTitle]?.media ?? [];
-  const defaultCount =
-    data?.videoMap.colors[DEFAULT_VIDEO_KEY]?.videos.length ?? 0;
+  const defaultVideos = data?.videoMap.colors[DEFAULT_VIDEO_KEY]?.videos ?? [];
+  const defaultCount = defaultVideos.length;
+  const defaultPoster = defaultVideos[0]?.poster || null;
   const statusOf = (kind: ListKind, key = color.publicTitle) =>
     data ? uploads[uploadKey(data.product.id, kind, key)] : undefined;
   const pickerKind: ListKind = picker === "video" ? "video" : "media";
@@ -723,17 +725,7 @@ export default function ConfigTool() {
   return (
     <>
       <header className="topbar">
-        <div className="brand">
-          <span className="brand-mark" aria-hidden>
-            <i />
-            <i />
-            <i />
-          </span>
-          <div className="brand-text">
-            <strong>色卡工作台</strong>
-            <span>按颜色设置商品页的图片和视频</span>
-          </div>
-        </div>
+        <strong className="brand">色卡工作台</strong>
         <button className="link" onClick={logout}>
           退出登录
         </button>
@@ -741,7 +733,7 @@ export default function ConfigTool() {
 
       <main className="layout">
         <div className="grid">
-          <section className="panel rail" aria-label="商品列表">
+          <section className="rail" aria-label="商品列表">
             <div className="search">
               <span className="search-icon">
                 <Icon name="search" />
@@ -796,7 +788,7 @@ export default function ConfigTool() {
             </ul>
           </section>
 
-          <section className="panel detail" ref={detailRef} aria-label="商品设置">
+          <section className="detail" ref={detailRef} aria-label="商品设置">
             {!selected && (
               <div className="empty-state">
                 <h2>先选一个商品</h2>
@@ -880,132 +872,142 @@ export default function ConfigTool() {
                   </div>
                 )}
 
-                {data.colors.length > 0 && (
-                  <>
-                    <div className="color-tools">
-                      <p className="help">
-                        共 {data.colors.length} 个颜色，已设置 {doneCount} 个
-                      </p>
-                      {manyColors && (
-                        <>
-                          <label>
+                <div className={"work" + (data.colors.length > 0 ? "" : " single")}>
+                  {data.colors.length > 0 && (
+                    <div className="book">
+                      <div className="color-tools">
+                        <p className="help">
+                          共 {data.colors.length} 个颜色，已设置 {doneCount} 个
+                        </p>
+                        {manyColors && (
+                          <>
+                            <label>
+                              <input
+                                type="checkbox"
+                                checked={unsetOnly}
+                                onChange={(e) => setUnsetOnly(e.target.checked)}
+                              />
+                              只看未设置
+                            </label>
                             <input
-                              type="checkbox"
-                              checked={unsetOnly}
-                              onChange={(e) => setUnsetOnly(e.target.checked)}
+                              type="search"
+                              value={colorQuery}
+                              onChange={(e) => setColorQuery(e.target.value)}
+                              placeholder="搜索颜色"
+                              aria-label="搜索颜色"
                             />
-                            只看未设置
-                          </label>
-                          <input
-                            type="search"
-                            value={colorQuery}
-                            onChange={(e) => setColorQuery(e.target.value)}
-                            placeholder="搜索颜色"
-                            aria-label="搜索颜色"
-                          />
-                        </>
-                      )}
+                          </>
+                        )}
+                      </div>
+                      <nav
+                        className="tabs"
+                        aria-label="颜色"
+                      >
+                        {[DEFAULT_TAB, ...shownColors].map((c) => {
+                          const key = c.publicTitle;
+                          const m = idsOf(data, "media", key).length;
+                          const v = idsOf(data, "video", key).length;
+                          const chip = c === DEFAULT_TAB ? defaultPoster : c.imageSrc;
+                          const busy =
+                            statusOf("media", key)?.busy || statusOf("video", key)?.busy;
+                          const summary = busy
+                            ? "正在处理…"
+                            : m + v === 0
+                              ? "未设置"
+                              : [m && `主图 ${m}`, v && `视频 ${v}`]
+                                  .filter(Boolean)
+                                  .join(" · ");
+                          return (
+                            <button
+                              key={key}
+                              className={
+                                "tab" +
+                                (key === color.publicTitle ? " active" : "") +
+                                (m + v === 0 ? " unset" : "")
+                              }
+                              aria-current={key === color.publicTitle}
+                              onClick={() => setTab(key)}
+                            >
+                              <span
+                                className={
+                                  "swatch-chip" + (c === DEFAULT_TAB ? "" : " fabric")
+                                }
+                                aria-hidden
+                              >
+                                {chip && (
+                                  // eslint-disable-next-line @next/next/no-img-element
+                                  <img src={thumbSrc(chip)} alt="" />
+                                )}
+                              </span>
+                              <span>
+                                <strong>{c === DEFAULT_TAB ? "默认视频" : key}</strong>
+                                <small>{summary}</small>
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </nav>
                     </div>
-                    <nav
-                      className={"tabs" + (manyColors ? " many" : "")}
-                      aria-label="颜色"
-                    >
-                      {[DEFAULT_TAB, ...shownColors].map((c) => {
-                        const key = c.publicTitle;
-                        const m = idsOf(data, "media", key).length;
-                        const v = idsOf(data, "video", key).length;
-                        const busy =
-                          statusOf("media", key)?.busy || statusOf("video", key)?.busy;
-                        const summary = busy
-                          ? "正在处理…"
-                          : m + v === 0
-                            ? "未设置"
-                            : [m && `主图 ${m}`, v && `视频 ${v}`]
-                                .filter(Boolean)
-                                .join(" · ");
-                        return (
-                          <button
-                            key={key}
-                            className={
-                              "tab" +
-                              (key === color.publicTitle ? " active" : "") +
-                              (m + v === 0 ? " unset" : "")
-                            }
-                            aria-current={key === color.publicTitle}
-                            onClick={() => setTab(key)}
-                          >
-                            {c === DEFAULT_TAB ? null : c.imageSrc ? (
-                              // eslint-disable-next-line @next/next/no-img-element
-                              <img src={c.imageSrc} alt="" className="swatch-chip" />
-                            ) : (
-                              <span className="swatch-chip" aria-hidden />
-                            )}
-                            <span>
-                              <strong>{c === DEFAULT_TAB ? "默认视频" : key}</strong>
-                              <small>{summary}</small>
-                            </span>
-                          </button>
-                        );
-                      })}
-                    </nav>
-                  </>
-                )}
+                  )}
 
-                {data.colors.length > 0 && (
-                  <h3 className="current-color">{colorName}</h3>
-                )}
-                {/* Keyed so drag / confirm state never leaks between colors. */}
-                <div key={`${data.product.id}|${color.publicTitle}`}>
-                  {!isDefault && (
-                    <MediaStrip
-                      title="主图区"
-                      help="顾客选中这个颜色后，商品页主图区按这里的顺序展示。如果只放视频，后面会自动补上 alt 与颜色名相同的商品图。"
-                      emptyText="还没设置，现在展示商品自己的图片和视频。"
-                      items={media.map((m) => mediaToItem(m, productMedia ?? []))}
-                      state={statusOf("media")}
-                      acceptImages
-                      onUpload={(files) => uploadFiles("media", color, files)}
-                      onRemove={(id) => removeEntry("media", color.publicTitle, id)}
-                      onReorder={(ids) => reorder("media", color.publicTitle, ids)}
-                      onPreview={setPreview}
-                      actions={
-                        <>
-                          <button className="btn sm" onClick={() => setPicker("product")}>
-                            选商品图片和视频
-                          </button>
-                          <button className="btn sm" onClick={() => setPicker("media")}>
+                  <div className="editor">
+                    {data.colors.length > 0 && (
+                      <h3 className="current-color">{colorName}</h3>
+                    )}
+                    {/* Keyed so drag / confirm state never leaks between colors. */}
+                    <div key={`${data.product.id}|${color.publicTitle}`}>
+                      {!isDefault && (
+                        <MediaStrip
+                          title="主图区"
+                          help="顾客选中这个颜色后，商品页主图区按这里的顺序展示，拖动可以调整顺序。如果只放视频，后面会自动补上 alt 与颜色名相同的商品图。"
+                          emptyText="还没设置，现在展示商品自己的图片和视频。"
+                          items={media.map((m) => mediaToItem(m, productMedia ?? []))}
+                          state={statusOf("media")}
+                          acceptImages
+                          onUpload={(files) => uploadFiles("media", color, files)}
+                          onRemove={(id) => removeEntry("media", color.publicTitle, id)}
+                          onReorder={(ids) => reorder("media", color.publicTitle, ids)}
+                          onPreview={setPreview}
+                          actions={
+                            <>
+                              <button className="btn sm" onClick={() => setPicker("product")}>
+                                选商品图片和视频
+                              </button>
+                              <button className="btn sm" onClick={() => setPicker("media")}>
+                                选已上传的视频
+                              </button>
+                            </>
+                          }
+                        />
+                      )}
+                      <MediaStrip
+                        title="实拍小视频"
+                        help={
+                          isDefault
+                            ? "没有单独设置实拍小视频的颜色，都会展示这里的视频，拖动可以调整顺序。"
+                            : "顾客选中这个颜色后，商品页右侧展示的小视频，拖动可以调整顺序。"
+                        }
+                        emptyText={
+                          isDefault
+                            ? "还没设置。"
+                            : defaultCount > 0
+                              ? `还没设置，现在展示默认视频（${defaultCount} 个）。`
+                              : "还没设置，也没有默认视频，现在不展示。"
+                        }
+                        items={videos.map(videoToItem)}
+                        state={statusOf("video")}
+                        onUpload={(files) => uploadFiles("video", color, files)}
+                        onRemove={(id) => removeEntry("video", color.publicTitle, id)}
+                        onReorder={(ids) => reorder("video", color.publicTitle, ids)}
+                        onPreview={setPreview}
+                        actions={
+                          <button className="btn sm" onClick={() => setPicker("video")}>
                             选已上传的视频
                           </button>
-                        </>
-                      }
-                    />
-                  )}
-                  <MediaStrip
-                    title={isDefault ? "默认视频" : "实拍小视频"}
-                    help={
-                      isDefault
-                        ? "没有单独设置实拍小视频的颜色，都会展示这里的视频。"
-                        : "顾客选中这个颜色后，商品页右侧展示的小视频。"
-                    }
-                    emptyText={
-                      isDefault
-                        ? "还没设置。"
-                        : defaultCount > 0
-                          ? `还没设置，现在展示默认视频（${defaultCount} 个）。`
-                          : "还没设置，也没有默认视频，现在不展示。"
-                    }
-                    items={videos.map(videoToItem)}
-                    state={statusOf("video")}
-                    onUpload={(files) => uploadFiles("video", color, files)}
-                    onRemove={(id) => removeEntry("video", color.publicTitle, id)}
-                    onReorder={(ids) => reorder("video", color.publicTitle, ids)}
-                    onPreview={setPreview}
-                    actions={
-                      <button className="btn sm" onClick={() => setPicker("video")}>
-                        选已上传的视频
-                      </button>
-                    }
-                  />
+                        }
+                      />
+                    </div>
+                  </div>
                 </div>
               </>
             )}

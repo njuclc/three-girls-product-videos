@@ -1,6 +1,8 @@
 "use client";
 
 import { useEffect, useRef, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
+import { useDragOrder } from "./use-drag-order";
 
 /* ---------- Types (mirror the API JSON) ---------- */
 
@@ -156,7 +158,7 @@ export function mediaToItem(
 }
 
 /** Ask Shopify's CDN for a small rendition of an image. */
-function thumbSrc(url: string): string {
+export function thumbSrc(url: string): string {
   if (!url.includes("cdn.shopify.com")) return url;
   return `${url}${url.includes("?") ? "&" : "?"}width=320`;
 }
@@ -170,6 +172,7 @@ const ICONS = {
   left: "M15 5l-7 7 7 7",
   right: "M9 5l7 7-7 7",
   plus: "M12 5v14M5 12h14",
+  grip: "M9 6h.01M15 6h.01M9 12h.01M15 12h.01M9 18h.01M15 18h.01",
   external: "M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5",
 };
 
@@ -307,11 +310,21 @@ export function MediaStrip({
   actions: ReactNode;
 }) {
   const input = useRef<HTMLInputElement>(null);
-  const [dragId, setDragId] = useState<string | null>(null);
   const [confirmId, setConfirmId] = useState<string | null>(null);
   const [over, setOver] = useState(false);
   const busy = state?.busy ?? false;
   const sortable = items.length > 1;
+  const { drag, onPointerDown } = useDragOrder(
+    items.map((i) => i.id),
+    onReorder,
+  );
+  const dragged = drag && items.find((i) => i.id === drag.id);
+  // While dragging, show the order it would be dropped in.
+  const shown = drag
+    ? [...items].sort(
+        (a, b) => drag.order.indexOf(a.id) - drag.order.indexOf(b.id),
+      )
+    : items;
 
   function move(id: string, to: number) {
     const ids = items.map((i) => i.id);
@@ -321,7 +334,7 @@ export function MediaStrip({
     onReorder(ids);
   }
 
-  // Reordering drags carry no Files — don't treat them as uploads.
+  // Ignore drags of page content (selected text, links); only files upload.
   const hasFiles = (e: React.DragEvent) =>
     e.dataTransfer.types.includes("Files");
 
@@ -355,20 +368,16 @@ export function MediaStrip({
       {items.length === 0 && <p className="fallback">{emptyText}</p>}
 
       <ul className="strip">
-        {items.map((item, i) => (
+        {shown.map((item, i) => (
           <li
             key={item.id}
-            className={"strip-item" + (dragId === item.id ? " dragging" : "")}
-            draggable={sortable && confirmId !== item.id}
-            onDragStart={() => setDragId(item.id)}
-            onDragOver={(e) => dragId && e.preventDefault()}
-            onDrop={(e) => {
-              if (!dragId) return;
-              e.preventDefault();
-              move(dragId, i);
-              setDragId(null);
-            }}
-            onDragEnd={() => setDragId(null)}
+            className={
+              "strip-item" +
+              (sortable ? " sortable" : "") +
+              (drag?.id === item.id ? " dragging" : "")
+            }
+            data-drag-id={item.id}
+            onPointerDown={onPointerDown}
           >
             <button
               className="strip-thumb"
@@ -390,11 +399,16 @@ export function MediaStrip({
                   {item.status === "FAILED" ? "处理失败" : "处理中…"}
                 </span>
               )}
+              {sortable && (
+                <span className="drag-handle" data-drag-handle title="拖动排序">
+                  <Icon name="grip" size={16} />
+                </span>
+              )}
             </button>
             <span className="strip-name" title={item.name}>
               {item.name}
             </span>
-            <div className="strip-foot">
+            <div className="strip-foot" data-no-drag>
               <span className="type-label">{item.typeLabel}</span>
               {sortable && (
                 <>
@@ -430,6 +444,7 @@ export function MediaStrip({
             {confirmId === item.id && (
               <div
                 className="confirm"
+                data-no-drag
                 role="alertdialog"
                 aria-label={`确认移除 ${item.name}`}
                 onKeyDown={(e) => e.key === "Escape" && setConfirmId(null)}
@@ -482,6 +497,25 @@ export function MediaStrip({
         </li>
       </ul>
       <StatusNote state={state} />
+      {drag &&
+        dragged &&
+        createPortal(
+          <div
+            className="drag-ghost"
+            style={{
+              width: drag.width,
+              transform: `translate(${drag.x}px, ${drag.y}px)`,
+            }}
+            aria-hidden
+          >
+            {dragged.thumb && (
+              // eslint-disable-next-line @next/next/no-img-element
+              <img src={thumbSrc(dragged.thumb)} alt="" />
+            )}
+            <span className="order-chip">{drag.order.indexOf(drag.id) + 1}</span>
+          </div>,
+          document.body,
+        )}
     </section>
   );
 }
