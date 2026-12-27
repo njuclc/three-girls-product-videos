@@ -33,6 +33,8 @@ export async function POST(req: Request) {
     mode?: string;
     // upload mode:
     resourceUrl?: string;
+    /** Existing Shopify Video GID to reuse instead of `resourceUrl`. */
+    fileId?: string;
     filename?: string;
     type?: string; // "image" | "video"
     // product_media mode:
@@ -77,13 +79,20 @@ export async function POST(req: Request) {
     } else {
       const { resourceUrl, filename } = body;
       const type = body.type === "image" ? "image" : "video";
-      if (!resourceUrl) {
-        return NextResponse.json({ error: "resourceUrl is required" }, { status: 400 });
+      const reuseId = type === "video" ? body.fileId : undefined;
+      if (!resourceUrl && !reuseId) {
+        return NextResponse.json(
+          { error: "resourceUrl or fileId is required" },
+          { status: 400 },
+        );
+      }
+      if (reuseId && entry.media.some((m) => m.kind === "upload" && m.fileId === reuseId)) {
+        return NextResponse.json({ error: "该颜色已有这个视频" }, { status: 409 });
       }
 
       let fileId: string;
       if (type === "image") {
-        fileId = await registerMediaFile(resourceUrl, "IMAGE", `Gallery image for ${color}`);
+        fileId = await registerMediaFile(resourceUrl!, "IMAGE", `Gallery image for ${color}`);
         let status = "PROCESSING";
         let url = "";
         let width = 0;
@@ -108,7 +117,7 @@ export async function POST(req: Request) {
           status,
         };
       } else {
-        fileId = await registerFile(resourceUrl, `Gallery video for ${color}`);
+        fileId = reuseId ?? (await registerFile(resourceUrl!, `Gallery video for ${color}`));
         let status = "PROCESSING";
         let url = "";
         let poster = "";
@@ -117,8 +126,12 @@ export async function POST(req: Request) {
           status = r.status;
           url = r.hdUrl;
           poster = r.poster;
-        } catch {
+        } catch (error) {
+          if (reuseId) throw error;
           // ignore; refresh later
+        }
+        if (reuseId && (status === "UNKNOWN" || status === "FAILED")) {
+          return NextResponse.json({ error: "这个视频已不可用" }, { status: 404 });
         }
         appended = {
           kind: "upload",

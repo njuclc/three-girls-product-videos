@@ -1,77 +1,41 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  Icon,
+  LibraryPicker,
+  MediaStrip,
+  PreviewModal,
+  ProductMediaPicker,
+  mediaEntryId,
+  mediaToItem,
+  videoToItem,
+  type LibraryVideo,
+  type MediaEntry,
+  type Preview,
+  type Product,
+  type ProductMediaItem,
+  type SwatchColor,
+  type UploadStatus,
+  type VideoEntry,
+} from "./config-parts";
 
-/* ---------- Types (mirror the API JSON) ---------- */
-
-interface Product {
-  id: string;
-  title: string;
-  handle: string;
-  image: string | null;
-}
-interface SwatchColor {
-  variantId: number | null;
-  publicTitle: string;
-  imageSrc: string | null;
-}
-interface VideoEntry {
-  fileId: string;
-  url: string;
-  filename: string;
-  status: string;
-  // Poster / cover image URL. Optional: older entries predate poster support
-  // and get backfilled on the next status refresh.
-  poster?: string;
-}
-interface ColorVideoMap {
-  version: number;
-  colors: Record<string, { variantId: number | null; videos: VideoEntry[] }>;
-}
-type MediaEntry =
-  | {
-      kind: "upload";
-      type: "image" | "video";
-      fileId: string;
-      url: string;
-      poster?: string;
-      width?: number;
-      height?: number;
-      filename: string;
-      status: string;
-    }
-  | {
-      kind: "product_media";
-      mediaId: string;
-      type: "image" | "video" | "external_video" | "model";
-    };
-interface ColorMediaMap {
-  version: number;
-  colors: Record<string, { media: MediaEntry[] }>;
-}
-interface ProductMediaItem {
-  id: string;
-  type: "image" | "video" | "external_video" | "model";
-  alt: string;
-  previewUrl: string;
-  videoUrl: string | null;
-  status: string | null;
-}
 interface ProductData {
   product: Product;
   colors: SwatchColor[];
-  swatchSource: string;
   swatchNote: string | null;
-  videoMap: ColorVideoMap;
-  mediaMap: ColorMediaMap;
+  videoMap: {
+    version: number;
+    colors: Record<string, { variantId: number | null; videos: VideoEntry[] }>;
+  };
+  mediaMap: {
+    version: number;
+    colors: Record<string, { media: MediaEntry[] }>;
+  };
 }
 
-type UploadState = Record<string, { busy: boolean; message: string }>;
-
-/** Unique id of a media entry within its color (fileId or mediaId). */
-function mediaEntryId(m: MediaEntry): string {
-  return m.kind === "upload" ? m.fileId : m.mediaId;
-}
+/** The two lists a color has: main gallery media, and showcase videos. */
+type ListKind = "media" | "video";
 
 /**
  * Reserved color key for the product-level default / fallback video list.
@@ -80,60 +44,123 @@ function mediaEntryId(m: MediaEntry): string {
  * can fall back to it when a real color has no video of its own.
  */
 const DEFAULT_VIDEO_KEY = "__default__";
+const DEFAULT_TAB: SwatchColor = {
+  variantId: null,
+  publicTitle: DEFAULT_VIDEO_KEY,
+  imageSrc: null,
+};
 
-/* ---------- Tiny inline icons ---------- */
+/** Above this many colors, the tabs scroll in a box and can be filtered. */
+const MANY_COLORS = 12;
 
-function IconSearch() {
-  return (
-    <svg
-      width="14"
-      height="14"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="2"
-      strokeLinecap="round"
-      aria-hidden
-    >
-      <circle cx="11" cy="11" r="7" />
-      <path d="m20 20-3.5-3.5" />
-    </svg>
-  );
+/* ---------- Requests ---------- */
+
+/** Thrown by request helpers so callers can branch on the HTTP status. */
+class ApiError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+  ) {
+    super(message);
+  }
 }
 
-function IconRefresh() {
-  return (
-    <svg
-      width="13"
-      height="13"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="2"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden
-    >
-      <path d="M21 12a9 9 0 1 1-2.64-6.36" />
-      <path d="M21 3v6h-6" />
-    </svg>
-  );
+function errorText(e: unknown, fallback: string): string {
+  const text = e instanceof Error ? e.message : "";
+  if (/does not permit more than/i.test(text))
+    return "Shopify 的视频数量已到套餐上限，请改用已上传的视频，或联系管理员清理。";
+  if (/failed to fetch|networkerror|load failed/i.test(text))
+    return "网络连接失败，请检查网络后重试。";
+  return text || fallback;
 }
 
-function IconX() {
+async function readJson(res: Response, fallback: string) {
+  const json = await res.json().catch(() => ({}));
+  if (res.status === 401)
+    throw new ApiError("登录已过期，请刷新页面重新登录。", 401);
+  if (!res.ok) throw new ApiError(json.error || fallback, res.status);
+  return json;
+}
+
+async function postJson(url: string, body: unknown, fallback: string) {
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  return readJson(res, fallback);
+}
+
+/** Send a file to Shopify's staged target. XHR, because fetch has no progress. */
+function sendFile(
+  target: { url: string; parameters: { name: string; value: string }[] },
+  file: File,
+  onProgress: (percent: number) => void,
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const form = new FormData();
+    for (const p of target.parameters) form.append(p.name, p.value);
+    form.append("file", file);
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", target.url);
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable) onProgress(Math.round((e.loaded / e.total) * 100));
+    };
+    xhr.onload = () =>
+      xhr.status >= 200 && xhr.status < 300
+        ? resolve()
+        : reject(new Error(`文件上传失败（${xhr.status}），请重试。`));
+    xhr.onerror = () => reject(new Error("上传中断，请检查网络后重试。"));
+    xhr.send(form);
+  });
+}
+
+/** Duration (ms) of a local video, or null if the browser can't decode it. */
+function readDuration(file: File): Promise<number | null> {
+  return new Promise((resolve) => {
+    const video = document.createElement("video");
+    const url = URL.createObjectURL(file);
+    const finish = (ms: number | null) => {
+      clearTimeout(timer);
+      video.removeAttribute("src");
+      URL.revokeObjectURL(url);
+      resolve(ms);
+    };
+    const timer = setTimeout(() => finish(null), 5000);
+    video.preload = "metadata";
+    video.onloadedmetadata = () =>
+      finish(Number.isFinite(video.duration) ? video.duration * 1000 : null);
+    video.onerror = () => finish(null);
+    video.src = url;
+  });
+}
+
+/* ---------- Data helpers ---------- */
+
+function idsOf(data: ProductData, kind: ListKind, color: string): string[] {
+  return kind === "video"
+    ? (data.videoMap.colors[color]?.videos ?? []).map((v) => v.fileId)
+    : (data.mediaMap.colors[color]?.media ?? []).map(mediaEntryId);
+}
+
+function isPending(data: ProductData): boolean {
+  // FAILED is terminal, so it must not keep the auto-poll alive. Product-media
+  // references carry no status.
   return (
-    <svg
-      width="10"
-      height="10"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="2.6"
-      strokeLinecap="round"
-      aria-hidden
-    >
-      <path d="M6 6l12 12M18 6L6 18" />
-    </svg>
+    Object.values(data.videoMap.colors).some((c) =>
+      c.videos.some(
+        (v) =>
+          v.status !== "FAILED" && (v.status !== "READY" || !v.url || !v.poster),
+      ),
+    ) ||
+    Object.values(data.mediaMap.colors).some((c) =>
+      c.media.some(
+        (m) =>
+          m.kind === "upload" &&
+          m.status !== "FAILED" &&
+          (m.status !== "READY" || !m.url || (m.type === "image" && !m.width)),
+      ),
+    )
   );
 }
 
@@ -142,414 +169,556 @@ function IconX() {
 export default function ConfigTool() {
   const [query, setQuery] = useState("");
   const [products, setProducts] = useState<Product[]>([]);
-  const [searching, setSearching] = useState(false);
+  const [cursor, setCursor] = useState<string | null>(null);
+  const [searching, setSearching] = useState(true);
 
+  const [selected, setSelected] = useState<Product | null>(null);
   const [data, setData] = useState<ProductData | null>(null);
-  const [loadingProduct, setLoadingProduct] = useState(false);
+  const [loadError, setLoadError] = useState("");
+  const [tab, setTab] = useState(DEFAULT_VIDEO_KEY);
+  const [colorQuery, setColorQuery] = useState("");
+  const [unsetOnly, setUnsetOnly] = useState(false);
+  const [productMedia, setProductMedia] = useState<ProductMediaItem[] | null>(null);
+
   const [error, setError] = useState("");
   const [refreshing, setRefreshing] = useState(false);
-  const [upload, setUpload] = useState<UploadState>({});
-  const [mediaUpload, setMediaUpload] = useState<UploadState>({});
-  const [productMedia, setProductMedia] = useState<ProductMediaItem[]>([]);
+  const [saving, setSaving] = useState(0);
+  // Id of the product whose change was saved last.
+  const [savedId, setSavedId] = useState("");
+  const [uploads, setUploads] = useState<Record<string, UploadStatus>>({});
+  const [picker, setPicker] = useState<"product" | "media" | "video" | null>(null);
+  const [preview, setPreview] = useState<Preview | null>(null);
+  const detailRef = useRef<HTMLElement>(null);
 
-  const searchProducts = useCallback(async (q: string) => {
-    setSearching(true);
-    setError("");
+  /* ----- Saving ----- */
+
+  // Every save rewrites a whole metafield on the server (read, change, write),
+  // so two at once could drop one of the changes. Run them one at a time.
+  const queue = useRef<Promise<unknown>>(Promise.resolve());
+  const pendingSaves = useRef(0);
+
+  function save(
+    url: string,
+    body: { productId: string } & Record<string, unknown>,
+    fallback: string,
+  ) {
+    pendingSaves.current += 1;
+    setSaving(pendingSaves.current);
+    const job = queue.current.then(() => postJson(url, body, fallback));
+    queue.current = job.catch(() => {});
+    return job
+      .then((json) => {
+        setSavedId(body.productId);
+        return json;
+      })
+      .finally(() => {
+        pendingSaves.current -= 1;
+        setSaving(pendingSaves.current);
+      });
+  }
+
+  /** Edit local data, unless another product has been opened meanwhile. */
+  function patch(productId: string, edit: (draft: ProductData) => void) {
+    setData((prev) => {
+      if (!prev || prev.product.id !== productId) return prev;
+      const draft = structuredClone(prev);
+      edit(draft);
+      return draft;
+    });
+  }
+
+  function appendEntry(
+    productId: string,
+    kind: ListKind,
+    color: SwatchColor,
+    entry: VideoEntry | MediaEntry,
+  ) {
+    const key = color.publicTitle;
+    patch(productId, (d) => {
+      if (kind === "video") {
+        const list = (d.videoMap.colors[key] ??= {
+          variantId: color.variantId,
+          videos: [],
+        });
+        const video = entry as VideoEntry;
+        if (!list.videos.some((v) => v.fileId === video.fileId))
+          list.videos.push(video);
+      } else {
+        const list = (d.mediaMap.colors[key] ??= { media: [] });
+        const media = entry as MediaEntry;
+        if (!list.media.some((m) => mediaEntryId(m) === mediaEntryId(media)))
+          list.media.push(media);
+      }
+    });
+  }
+
+  /* ----- Products ----- */
+
+  const searchId = useRef(0);
+  const searchProducts = useCallback(
+    async (q: string, after: string | null = null) => {
+      const id = ++searchId.current;
+      setSearching(true);
+      try {
+        const params = new URLSearchParams({ q });
+        if (after) params.set("after", after);
+        const json = await readJson(
+          await fetch(`/api/products?${params}`),
+          "搜索失败",
+        );
+        if (id !== searchId.current) return;
+        setProducts((prev) =>
+          after ? [...prev, ...json.products] : json.products,
+        );
+        setCursor(json.nextCursor);
+      } catch (e) {
+        if (id === searchId.current) setError(errorText(e, "搜索失败"));
+      } finally {
+        if (id === searchId.current) setSearching(false);
+      }
+    },
+    [],
+  );
+
+  // Search as you type.
+  const firstSearch = useRef(true);
+  useEffect(() => {
+    const delay = firstSearch.current ? 0 : 300;
+    firstSearch.current = false;
+    const timer = setTimeout(() => searchProducts(query.trim()), delay);
+    return () => clearTimeout(timer);
+  }, [query, searchProducts]);
+
+  const selectId = useRef(0);
+  const selectProduct = useCallback(async (p: Product) => {
+    const id = ++selectId.current;
+    setSelected(p);
+    setData(null);
+    setLoadError("");
+    setProductMedia(null);
+    setPicker(null);
+    setColorQuery("");
+    setUnsetOnly(false);
+    setSavedId("");
+    // Keep the product across a page reload.
+    window.history.replaceState(null, "", `?product=${p.id.split("/").pop()}`);
+    const param = encodeURIComponent(p.id);
+    // Loaded alongside, for the picker and the thumbnails of its references.
+    fetch(`/api/product-media?productId=${param}`)
+      .then((r) => (r.ok ? r.json() : { media: [] }))
+      .catch(() => ({ media: [] }))
+      .then((j) => id === selectId.current && setProductMedia(j.media ?? []));
     try {
-      const res = await fetch(`/api/products?q=${encodeURIComponent(q)}`);
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error || "搜索失败");
-      setProducts(json.products);
+      // Let earlier saves land first, or the page would show stale lists.
+      await queue.current;
+      const json = (await readJson(
+        await fetch(`/api/colors?productId=${param}`),
+        "加载商品失败",
+      )) as ProductData;
+      if (id !== selectId.current) return;
+      setData(json);
+      setSelected(json.product);
+      setTab(json.colors[0]?.publicTitle ?? DEFAULT_VIDEO_KEY);
     } catch (e) {
-      setError(e instanceof Error ? e.message : "搜索失败");
-    } finally {
-      setSearching(false);
+      if (id === selectId.current) setLoadError(errorText(e, "加载商品失败"));
     }
   }, []);
 
-  // Initial load of products.
+  function openProduct(p: Product) {
+    selectProduct(p);
+    // On narrow screens the detail sits below the list.
+    if (window.matchMedia("(max-width: 880px)").matches)
+      detailRef.current?.scrollIntoView({ behavior: "smooth" });
+  }
+
   useEffect(() => {
-    searchProducts("");
-  }, [searchProducts]);
+    const id = new URLSearchParams(window.location.search).get("product");
+    if (id && /^\d+$/.test(id))
+      selectProduct({
+        id: `gid://shopify/Product/${id}`,
+        title: "",
+        handle: "",
+        image: null,
+      });
+  }, [selectProduct]);
 
-  async function selectProduct(p: Product) {
-    setLoadingProduct(true);
-    setError("");
-    setData(null);
-    setProductMedia([]);
+  /* ----- Library of already-uploaded videos ----- */
+
+  // Loaded on first need and shared by the pickers and the duplicate check;
+  // `libraryRef` mirrors the state so uploads running back-to-back see videos
+  // added a moment ago.
+  const [library, setLibrary] = useState<LibraryVideo[] | null>(null);
+  const libraryRef = useRef<LibraryVideo[] | null>(null);
+  const libraryLoad = useRef<Promise<LibraryVideo[]> | null>(null);
+
+  function updateLibrary(next: LibraryVideo[]) {
+    libraryRef.current = next;
+    setLibrary(next);
+  }
+
+  function loadLibrary(): Promise<LibraryVideo[]> {
+    if (libraryRef.current) return Promise.resolve(libraryRef.current);
+    libraryLoad.current ??= fetch("/api/video-library")
+      .then((res) => readJson(res, "加载已上传视频失败"))
+      .then((json) => {
+        updateLibrary(json.videos);
+        return json.videos as LibraryVideo[];
+      })
+      .finally(() => {
+        libraryLoad.current = null;
+      });
+    return libraryLoad.current;
+  }
+
+  /**
+   * Find the same video in Shopify Files: identical byte size, and the same
+   * duration when both sides know it. Never blocks an upload on failure.
+   */
+  async function findExisting(file: File): Promise<LibraryVideo | null> {
+    let videos: LibraryVideo[];
     try {
-      const res = await fetch(`/api/colors?productId=${encodeURIComponent(p.id)}`);
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error || "加载产品失败");
-      setData(json as ProductData);
-      // Product media powers the "add from product media" picker; load it in
-      // the background so the picker opens instantly.
-      fetch(`/api/product-media?productId=${encodeURIComponent(p.id)}`)
-        .then((r) => (r.ok ? r.json() : { media: [] }))
-        .then((j) => setProductMedia(j.media ?? []))
-        .catch(() => {});
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "加载产品失败");
-    } finally {
-      setLoadingProduct(false);
+      videos = await loadLibrary();
+    } catch {
+      return null;
     }
+    const sameSize = videos.filter((v) => v.fileSize === file.size);
+    if (sameSize.length === 0) return null;
+    const duration = await readDuration(file);
+    return (
+      sameSize.find(
+        (v) =>
+          duration == null ||
+          v.duration == null ||
+          Math.abs(v.duration - duration) < 500,
+      ) ?? null
+    );
   }
 
-  function setColorBusy(color: string, busy: boolean, message = "") {
-    setUpload((s) => ({ ...s, [color]: { busy, message } }));
+  /** Remember a fresh upload so the same file is reused for the next color. */
+  function rememberUpload(entry: VideoEntry, file: File) {
+    if (!libraryRef.current) return;
+    updateLibrary([
+      {
+        id: entry.fileId,
+        filename: file.name,
+        status: entry.status,
+        createdAt: new Date().toISOString(),
+        poster: entry.poster ?? "",
+        url: entry.url,
+        duration: null,
+        fileSize: file.size,
+      },
+      ...libraryRef.current,
+    ]);
   }
 
-  /** Upload one file through stage → direct upload → register, appending it. */
-  async function uploadOne(color: SwatchColor, file: File, prefix: string) {
-    const key = color.publicTitle;
+  /* ----- Adding ----- */
 
-    // 1. Ask Shopify for a staged target.
-    setColorBusy(key, true, `${prefix}正在申请上传…`);
-    const stageRes = await fetch("/api/upload/stage", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
+  const uploadKey = (productId: string, kind: ListKind, color: string) =>
+    `${productId}|${kind}|${color}`;
+
+  function setStatus(key: string, status: UploadStatus) {
+    setUploads((s) => ({ ...s, [key]: status }));
+  }
+
+  /** Add a file (new `resourceUrl` or existing `fileId`) to a color's list. */
+  async function register(
+    productId: string,
+    kind: ListKind,
+    color: SwatchColor,
+    source: { resourceUrl: string } | { fileId: string },
+    filename: string,
+    type: "image" | "video" = "video",
+  ): Promise<VideoEntry> {
+    const base = { productId, color: color.publicTitle, filename, ...source };
+    const json =
+      kind === "video"
+        ? await save(
+            "/api/upload/register",
+            { ...base, variantId: color.variantId },
+            "保存失败",
+          )
+        : await save(
+            "/api/media/register",
+            { ...base, mode: "upload", type },
+            "保存失败",
+          );
+    appendEntry(productId, kind, color, json.entry);
+    return json.entry;
+  }
+
+  /** Returns true when an already-uploaded copy was reused. */
+  async function addFile(
+    productId: string,
+    kind: ListKind,
+    color: SwatchColor,
+    file: File,
+    prefix: string,
+  ): Promise<boolean> {
+    const key = uploadKey(productId, kind, color.publicTitle);
+    const isImage = kind === "media" && file.type.startsWith("image/");
+    const step = (message: string, percent?: number) =>
+      setStatus(key, { busy: true, message: prefix + message, percent });
+
+    if (!isImage) {
+      step("正在检查是否已上传过…");
+      const existing = await findExisting(file);
+      if (existing) {
+        try {
+          await register(productId, kind, color, { fileId: existing.id }, file.name);
+          return true;
+        } catch (e) {
+          // 404: deleted from Shopify since the library was loaded — upload it.
+          if (!(e instanceof ApiError && e.status === 404)) throw e;
+          updateLibrary(
+            (libraryRef.current ?? []).filter((v) => v.id !== existing.id),
+          );
+        }
+      }
+    }
+
+    step("正在准备上传…");
+    const { target } = await postJson(
+      "/api/upload/stage",
+      {
         filename: file.name,
         mimeType: file.type || "video/mp4",
         fileSize: file.size,
-      }),
-    });
-    const stageJson = await stageRes.json();
-    if (!stageRes.ok) throw new Error(stageJson.error || "申请上传失败");
-    const target = stageJson.target as {
-      url: string;
-      resourceUrl: string;
-      parameters: { name: string; value: string }[];
-    };
-
-    // 2. Upload the bytes directly to the staged target (bypasses Vercel).
-    setColorBusy(key, true, `${prefix}正在上传视频…`);
-    const form = new FormData();
-    for (const p of target.parameters) form.append(p.name, p.value);
-    form.append("file", file);
-    const putRes = await fetch(target.url, { method: "POST", body: form });
-    if (!putRes.ok) {
-      throw new Error(`直传失败（${putRes.status}）`);
-    }
-
-    // 3. Register the file in Shopify + save to metafield.
-    setColorBusy(key, true, `${prefix}正在保存…`);
-    const regRes = await fetch("/api/upload/register", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        productId: data!.product.id,
-        color: key,
-        variantId: color.variantId,
-        resourceUrl: target.resourceUrl,
-        filename: file.name,
-      }),
-    });
-    const regJson = await regRes.json();
-    if (!regRes.ok) throw new Error(regJson.error || "登记失败");
-
-    // Update local state.
-    setData((prev) => {
-      if (!prev) return prev;
-      const map: ColorVideoMap = JSON.parse(JSON.stringify(prev.videoMap));
-      const entry = map.colors[key] ?? { variantId: color.variantId, videos: [] };
-      entry.videos.push(regJson.entry as VideoEntry);
-      map.colors[key] = entry;
-      return { ...prev, videoMap: map };
-    });
+        kind: isImage ? "image" : "video",
+      },
+      "申请上传失败",
+    );
+    step(`正在上传 ${file.name}`, 0);
+    await sendFile(target, file, (p) => step(`正在上传 ${file.name}`, p));
+    step("正在保存…");
+    const entry = await register(
+      productId,
+      kind,
+      color,
+      { resourceUrl: target.resourceUrl },
+      file.name,
+      isImage ? "image" : "video",
+    );
+    if (!isImage) rememberUpload(entry, file);
+    return false;
   }
 
-  /** Upload one or more files sequentially, preserving their picked order. */
-  async function uploadVideos(color: SwatchColor, files: File[]) {
+  /** Upload files one after another, keeping the picked order. */
+  async function uploadFiles(kind: ListKind, color: SwatchColor, files: File[]) {
     if (!data || files.length === 0) return;
-    const key = color.publicTitle;
-    let failed = 0;
-    for (let i = 0; i < files.length; i++) {
-      const prefix = files.length > 1 ? `(${i + 1}/${files.length}) ` : "";
-      try {
-        await uploadOne(color, files[i], prefix);
-      } catch (e) {
-        failed += 1;
-        setColorBusy(
-          key,
-          false,
-          `${prefix}${e instanceof Error ? e.message : "上传失败"}`,
+    const productId = data.product.id;
+    const key = uploadKey(productId, kind, color.publicTitle);
+    const failures: string[] = [];
+    let reused = 0;
+    for (const [i, file] of files.entries()) {
+      const allowed =
+        !file.type ||
+        file.type.startsWith("video/") ||
+        (kind === "media" && file.type.startsWith("image/"));
+      if (!allowed) {
+        failures.push(
+          `${file.name}：${kind === "media" ? "只支持图片和视频" : "这里只能放视频"}`,
         );
+        continue;
       }
-    }
-    if (failed === 0) setColorBusy(key, false, "");
-    else if (files.length > 1)
-      setColorBusy(key, false, `${failed}/${files.length} 个文件上传失败`);
-  }
-
-  /** Persist a new video order for a color (optimistic, then reconcile). */
-  async function reorderVideos(color: string, order: string[]) {
-    if (!data) return;
-    setData((prev) => {
-      if (!prev) return prev;
-      const map: ColorVideoMap = JSON.parse(JSON.stringify(prev.videoMap));
-      const entry = map.colors[color];
-      if (entry) {
-        const byId = new Map(entry.videos.map((v) => [v.fileId, v]));
-        entry.videos = order
-          .map((id) => byId.get(id))
-          .filter((v): v is VideoEntry => Boolean(v));
-      }
-      return { ...prev, videoMap: map };
-    });
-    try {
-      const res = await fetch("/api/videos/reorder", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ productId: data.product.id, color, order }),
-      });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error || "保存排序失败");
-      setData((prev) => (prev ? { ...prev, videoMap: json.videoMap } : prev));
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "保存排序失败");
-    }
-  }
-
-  async function removeVideo(color: string, fileId: string) {
-    if (!data) return;
-    try {
-      const res = await fetch("/api/videos/remove", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ productId: data.product.id, color, fileId }),
-      });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error || "删除失败");
-      setData((prev) => (prev ? { ...prev, videoMap: json.videoMap } : prev));
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "删除失败");
-    }
-  }
-
-  /* ---------- Gallery media (custom.color_media) ---------- */
-
-  function setMediaBusy(color: string, busy: boolean, message = "") {
-    setMediaUpload((s) => ({ ...s, [color]: { busy, message } }));
-  }
-
-  /** Upload one gallery media file through stage → direct upload → register. */
-  async function uploadMediaOne(color: string, file: File, prefix: string) {
-    const isImage = file.type.startsWith("image/");
-    const kind = isImage ? "image" : "video";
-
-    setMediaBusy(color, true, `${prefix}正在申请上传…`);
-    const stageRes = await fetch("/api/upload/stage", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        filename: file.name,
-        mimeType: file.type || (isImage ? "image/jpeg" : "video/mp4"),
-        fileSize: file.size,
-        kind,
-      }),
-    });
-    const stageJson = await stageRes.json();
-    if (!stageRes.ok) throw new Error(stageJson.error || "申请上传失败");
-    const target = stageJson.target as {
-      url: string;
-      resourceUrl: string;
-      parameters: { name: string; value: string }[];
-    };
-
-    setMediaBusy(color, true, `${prefix}正在上传${isImage ? "图片" : "视频"}…`);
-    const form = new FormData();
-    for (const p of target.parameters) form.append(p.name, p.value);
-    form.append("file", file);
-    const putRes = await fetch(target.url, { method: "POST", body: form });
-    if (!putRes.ok) throw new Error(`直传失败（${putRes.status}）`);
-
-    setMediaBusy(color, true, `${prefix}正在保存…`);
-    const regRes = await fetch("/api/media/register", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        productId: data!.product.id,
-        color,
-        mode: "upload",
-        type: kind,
-        resourceUrl: target.resourceUrl,
-        filename: file.name,
-      }),
-    });
-    const regJson = await regRes.json();
-    if (!regRes.ok) throw new Error(regJson.error || "登记失败");
-    setData((prev) => (prev ? { ...prev, mediaMap: regJson.mediaMap } : prev));
-  }
-
-  /** Upload one or more gallery files sequentially, preserving picked order. */
-  async function uploadMedia(color: string, files: File[]) {
-    if (!data || files.length === 0) return;
-    let failed = 0;
-    for (let i = 0; i < files.length; i++) {
-      const prefix = files.length > 1 ? `(${i + 1}/${files.length}) ` : "";
+      const prefix = files.length > 1 ? `第 ${i + 1}/${files.length} 个：` : "";
       try {
-        await uploadMediaOne(color, files[i], prefix);
+        if (await addFile(productId, kind, color, file, prefix)) reused += 1;
       } catch (e) {
-        failed += 1;
-        setMediaBusy(
-          color,
-          false,
-          `${prefix}${e instanceof Error ? e.message : "上传失败"}`,
-        );
+        failures.push(`${file.name}：${errorText(e, "上传失败")}`);
       }
     }
-    if (failed === 0) setMediaBusy(color, false, "");
-    else if (files.length > 1)
-      setMediaBusy(color, false, `${failed}/${files.length} 个文件上传失败`);
+    const reusedNote =
+      reused > 0 ? `${reused} 个视频之前上传过，已直接使用，没有占用新名额。` : "";
+    setStatus(
+      key,
+      failures.length > 0
+        ? {
+            busy: false,
+            message: `${failures.length} 个文件没有添加成功。${failures.join("；")}`,
+          }
+        : { busy: false, message: reusedNote, info: true },
+    );
   }
 
-  /** Reference an existing product media item into a color's gallery set. */
-  async function addFromProduct(color: string, item: ProductMediaItem) {
-    if (!data) return;
+  /** Run a picker's "add" action with its status shown in the dialog. */
+  async function pick(kind: ListKind, color: SwatchColor, add: () => Promise<unknown>) {
+    const key = uploadKey(data!.product.id, kind, color.publicTitle);
+    setStatus(key, { busy: true, message: "正在添加…" });
     try {
-      const res = await fetch("/api/media/register", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          productId: data.product.id,
-          color,
+      await add();
+      setStatus(key, { busy: false, message: "" });
+    } catch (e) {
+      setStatus(key, { busy: false, message: errorText(e, "添加失败") });
+    }
+  }
+
+  function pickLibrary(kind: ListKind, color: SwatchColor, v: LibraryVideo) {
+    const productId = data!.product.id;
+    return pick(kind, color, () =>
+      register(productId, kind, color, { fileId: v.id }, v.filename),
+    );
+  }
+
+  function pickProductMedia(color: SwatchColor, item: ProductMediaItem) {
+    const productId = data!.product.id;
+    return pick("media", color, async () => {
+      const json = await save(
+        "/api/media/register",
+        {
+          productId,
+          color: color.publicTitle,
           mode: "product_media",
           mediaId: item.id,
           mediaType: item.type,
-        }),
-      });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error || "添加失败");
-      setData((prev) => (prev ? { ...prev, mediaMap: json.mediaMap } : prev));
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "添加失败");
-    }
-  }
-
-  async function removeMedia(color: string, id: string) {
-    if (!data) return;
-    try {
-      const res = await fetch("/api/media/remove", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ productId: data.product.id, color, entryId: id }),
-      });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error || "删除失败");
-      setData((prev) => (prev ? { ...prev, mediaMap: json.mediaMap } : prev));
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "删除失败");
-    }
-  }
-
-  async function reorderMedia(color: string, order: string[]) {
-    if (!data) return;
-    setData((prev) => {
-      if (!prev) return prev;
-      const map: ColorMediaMap = JSON.parse(JSON.stringify(prev.mediaMap));
-      const entry = map.colors[color];
-      if (entry) {
-        const byId = new Map(entry.media.map((m) => [mediaEntryId(m), m]));
-        entry.media = order
-          .map((id) => byId.get(id))
-          .filter((m): m is MediaEntry => Boolean(m));
-      }
-      return { ...prev, mediaMap: map };
+        },
+        "添加失败",
+      );
+      appendEntry(productId, "media", color, json.entry);
     });
+  }
+
+  /* ----- Removing and ordering ----- */
+
+  /** Apply the order (or subset) `ids` to a local list. */
+  function applyIds(productId: string, kind: ListKind, color: string, ids: string[]) {
+    const rank = new Map(ids.map((id, i) => [id, i]));
+    const arrange = <T,>(list: T[], idOf: (item: T) => string) =>
+      list
+        .filter((item) => rank.has(idOf(item)))
+        .sort((a, b) => rank.get(idOf(a))! - rank.get(idOf(b))!);
+    patch(productId, (d) => {
+      const videos = d.videoMap.colors[color];
+      const media = d.mediaMap.colors[color];
+      if (kind === "video" && videos)
+        videos.videos = arrange(videos.videos, (v) => v.fileId);
+      if (kind === "media" && media)
+        media.media = arrange(media.media, mediaEntryId);
+    });
+  }
+
+  async function removeEntry(kind: ListKind, color: string, id: string) {
+    const productId = data!.product.id;
     try {
-      const res = await fetch("/api/media/reorder", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ productId: data.product.id, color, order }),
+      await save(
+        kind === "video" ? "/api/videos/remove" : "/api/media/remove",
+        { productId, color, [kind === "video" ? "fileId" : "entryId"]: id },
+        "移除失败",
+      );
+      patch(productId, (d) => {
+        const videos = d.videoMap.colors[color];
+        const media = d.mediaMap.colors[color];
+        if (kind === "video" && videos)
+          videos.videos = videos.videos.filter((v) => v.fileId !== id);
+        if (kind === "media" && media)
+          media.media = media.media.filter((m) => mediaEntryId(m) !== id);
       });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error || "保存排序失败");
-      setData((prev) => (prev ? { ...prev, mediaMap: json.mediaMap } : prev));
     } catch (e) {
-      setError(e instanceof Error ? e.message : "保存排序失败");
+      setError(errorText(e, "移除失败"));
     }
   }
 
-  async function refreshStatus() {
-    if (!data) return;
-    setRefreshing(true);
+  async function reorder(kind: ListKind, color: string, order: string[]) {
+    const productId = data!.product.id;
+    const before = idsOf(data!, kind, color);
+    applyIds(productId, kind, color, order);
     try {
-      const [videoRes, mediaRes] = await Promise.all([
-        fetch("/api/videos/refresh", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ productId: data.product.id }),
-        }),
-        fetch("/api/media/refresh", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ productId: data.product.id }),
-        }),
-      ]);
-      const videoJson = await videoRes.json();
-      const mediaJson = await mediaRes.json();
-      if (!videoRes.ok) throw new Error(videoJson.error || "刷新失败");
-      if (!mediaRes.ok) throw new Error(mediaJson.error || "刷新失败");
-      setData((prev) =>
-        prev
-          ? { ...prev, videoMap: videoJson.videoMap, mediaMap: mediaJson.mediaMap }
-          : prev,
+      await save(
+        kind === "video" ? "/api/videos/reorder" : "/api/media/reorder",
+        { productId, color, order },
+        "保存排序失败",
       );
     } catch (e) {
-      setError(e instanceof Error ? e.message : "刷新失败");
+      applyIds(productId, kind, color, before);
+      setError(errorText(e, "保存排序失败"));
+    }
+  }
+
+  /* ----- Processing status ----- */
+
+  async function refreshStatus() {
+    if (!data || refreshing) return;
+    const productId = data.product.id;
+    setRefreshing(true);
+    // Refreshing also writes the metafields, so it takes its turn in the queue.
+    const job = queue.current.then(() =>
+      Promise.all([
+        postJson("/api/videos/refresh", { productId }, "刷新失败"),
+        postJson("/api/media/refresh", { productId }, "刷新失败"),
+      ]),
+    );
+    queue.current = job.catch(() => {});
+    try {
+      const [videos, media] = await job;
+      // A change made meanwhile is newer than this answer; the next poll catches up.
+      if (pendingSaves.current === 0)
+        patch(productId, (d) => {
+          d.videoMap = videos.videoMap;
+          d.mediaMap = media.mediaMap;
+        });
+    } catch (e) {
+      setError(errorText(e, "刷新失败"));
     } finally {
       setRefreshing(false);
     }
   }
+
+  const hasPending = data != null && isPending(data);
+  const refreshRef = useRef(refreshStatus);
+  useEffect(() => {
+    refreshRef.current = refreshStatus;
+  });
+  useEffect(() => {
+    if (!hasPending) return;
+    let polls = 0;
+    const id = setInterval(() => {
+      polls += 1;
+      if (polls > 60) clearInterval(id);
+      else refreshRef.current();
+    }, 5000);
+    return () => clearInterval(id);
+  }, [hasPending]);
+
+  // Leaving mid-upload loses the file, so let the browser ask first.
+  const working = saving > 0 || Object.values(uploads).some((u) => u.busy);
+  useEffect(() => {
+    if (!working) return;
+    const warn = (e: BeforeUnloadEvent) => e.preventDefault();
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [working]);
 
   async function logout() {
     await fetch("/api/logout", { method: "POST" });
     window.location.reload();
   }
 
-  // A video is still "pending" while it transcodes (anything that is not yet a
-  // playable READY entry), but FAILED is terminal — it never becomes ready, so
-  // it must not keep the refresh button / auto-poll alive forever. Uploaded
-  // gallery media follows the same rule; product-media refs carry no status.
-  const hasPending = Boolean(
-    data &&
-      (Object.values(data.videoMap.colors).some((c) =>
-        c.videos.some(
-          (v) =>
-            v.status !== "FAILED" &&
-            (v.status !== "READY" || !v.url || !v.poster),
-        ),
-      ) ||
-        Object.values(data.mediaMap.colors).some((c) =>
-          c.media.some(
-            (m) =>
-              m.kind === "upload" &&
-              m.status !== "FAILED" &&
-              (m.status !== "READY" ||
-                !m.url ||
-                (m.type === "image" && !m.width)),
-          ),
-        )),
-  );
+  /* ----- Render ----- */
 
-  // Auto-poll Shopify for transcoding status while anything is still pending,
-  // so a freshly uploaded video fills in its status / URL without a manual click.
-  const refreshRef = useRef(refreshStatus);
-  refreshRef.current = refreshStatus;
-  useEffect(() => {
-    if (!hasPending) return;
-    let polls = 0;
-    const id = setInterval(() => {
-      polls += 1;
-      if (polls > 60) {
-        clearInterval(id);
-        return;
-      }
-      refreshRef.current();
-    }, 5000);
-    return () => clearInterval(id);
-  }, [hasPending]);
+  const color =
+    data?.colors.find((c) => c.publicTitle === tab) ?? DEFAULT_TAB;
+  const isDefault = color === DEFAULT_TAB;
+  const colorName = isDefault ? "默认视频" : color.publicTitle;
+  const videos = data?.videoMap.colors[color.publicTitle]?.videos ?? [];
+  const media = data?.mediaMap.colors[color.publicTitle]?.media ?? [];
+  const defaultCount =
+    data?.videoMap.colors[DEFAULT_VIDEO_KEY]?.videos.length ?? 0;
+  const statusOf = (kind: ListKind, key = color.publicTitle) =>
+    data ? uploads[uploadKey(data.product.id, kind, key)] : undefined;
+  const pickerKind: ListKind = picker === "video" ? "video" : "media";
+  const isSet = (key: string) =>
+    data != null &&
+    idsOf(data, "media", key).length + idsOf(data, "video", key).length > 0;
+  const doneCount = data?.colors.filter((c) => isSet(c.publicTitle)).length ?? 0;
+  const manyColors = (data?.colors.length ?? 0) > MANY_COLORS;
+  // The open color stays listed, so it doesn't vanish once something is added.
+  const shownColors = (data?.colors ?? []).filter(
+    (c) =>
+      c === color ||
+      (c.publicTitle.toLowerCase().includes(colorQuery.trim().toLowerCase()) &&
+        !(unsetOnly && isSet(c.publicTitle))),
+  );
+  const swatchFailed = data?.swatchNote?.startsWith("Could not") ?? false;
 
   return (
     <>
@@ -562,7 +731,7 @@ export default function ConfigTool() {
           </span>
           <div className="brand-text">
             <strong>色卡工作台</strong>
-            <span>Shopify 颜色媒体配置</span>
+            <span>按颜色设置商品页的图片和视频</span>
           </div>
         </div>
         <button className="link" onClick={logout}>
@@ -571,570 +740,316 @@ export default function ConfigTool() {
       </header>
 
       <main className="layout">
-        {error && <div className="banner error">{error}</div>}
-
         <div className="grid">
-          {/* Left: product search */}
-          <section className="panel rail">
-            <div className="panel-head">
-              <h2>产品</h2>
-              <span className="count-chip">{products.length}</span>
-            </div>
-            <form
-              className="search"
-              onSubmit={(e) => {
-                e.preventDefault();
-                searchProducts(query);
-              }}
-            >
+          <section className="panel rail" aria-label="商品列表">
+            <div className="search">
               <span className="search-icon">
-                <IconSearch />
+                <Icon name="search" />
               </span>
               <input
+                type="search"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
-                placeholder="搜索产品…"
+                placeholder="搜索商品名称"
+                aria-label="搜索商品名称"
               />
-              <button type="submit" className="btn sm" disabled={searching}>
-                {searching ? "…" : "搜索"}
-              </button>
-            </form>
-            <ul className="product-list">
+            </div>
+            <ul className="product-list" aria-busy={searching}>
               {products.map((p) => (
                 <li key={p.id}>
                   <button
                     className={
-                      "product-item" +
-                      (data?.product.id === p.id ? " active" : "")
+                      "product-item" + (selected?.id === p.id ? " active" : "")
                     }
-                    onClick={() => selectProduct(p)}
+                    aria-current={selected?.id === p.id}
+                    onClick={() => openProduct(p)}
                   >
                     {p.image ? (
                       // eslint-disable-next-line @next/next/no-img-element
-                      <img src={p.image} alt="" className="thumb" />
+                      <img src={p.image} alt="" className="thumb" loading="lazy" />
                     ) : (
                       <span className="thumb placeholder" />
                     )}
-                    <span className="product-title">{p.title}</span>
+                    <span className="product-title">
+                      {p.title}
+                      {p.configured && <small>已配置</small>}
+                    </span>
                   </button>
                 </li>
               ))}
-              {products.length === 0 && !searching && (
-                <li className="muted" style={{ padding: "10px 9px" }}>
-                  未找到产品。
+              {products.length === 0 && (
+                <li className="list-note">
+                  {searching ? "正在加载商品…" : "没有找到商品，换个名称试试。"}
+                </li>
+              )}
+              {cursor && (
+                <li>
+                  <button
+                    className="btn sm more"
+                    disabled={searching}
+                    onClick={() => searchProducts(query.trim(), cursor)}
+                  >
+                    {searching ? "正在加载…" : "加载更多商品"}
+                  </button>
                 </li>
               )}
             </ul>
           </section>
 
-          {/* Right: colors + uploads */}
-          <section className="panel">
-            {!data && !loadingProduct && (
+          <section className="panel detail" ref={detailRef} aria-label="商品设置">
+            {!selected && (
               <div className="empty-state">
-                <span className="brand-mark lg" aria-hidden>
-                  <i />
-                  <i />
-                  <i />
-                </span>
-                <h3>选择一个产品</h3>
-                <p>
-                  在左侧搜索并选择产品，为每个颜色配置主图区媒体和实拍展示视频。
-                </p>
+                <h2>先选一个商品</h2>
+                <p>在商品列表里搜索并点选，然后为每个颜色设置图片和视频。</p>
               </div>
             )}
-            {loadingProduct && (
-              <div className="empty-state">
-                <h3>正在加载产品…</h3>
+
+            {selected && (
+              <div className="product-header">
+                {selected.image && (
+                  // eslint-disable-next-line @next/next/no-img-element
+                  <img src={selected.image} alt="" className="thumb xl" />
+                )}
+                <div className="titles">
+                  <h2>{selected.title || "正在加载商品…"}</h2>
+                  {data && (
+                    <p className={"save-state" + (saving > 0 ? " saving" : "")} role="status">
+                      {saving > 0
+                        ? "正在保存…"
+                        : savedId === data.product.id
+                          ? "已保存，线上已更新"
+                          : "修改会自动保存，并直接更新线上商品页"}
+                    </p>
+                  )}
+                </div>
+                {hasPending && (
+                  <button className="btn sm" onClick={refreshStatus} disabled={refreshing}>
+                    <Icon name="refresh" />
+                    {refreshing ? "正在刷新…" : "刷新处理状态"}
+                  </button>
+                )}
+                {data?.product.onlineStoreUrl && (
+                  <a
+                    className="btn sm"
+                    href={data.product.onlineStoreUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    查看商品页
+                    <Icon name="external" size={13} />
+                  </a>
+                )}
+              </div>
+            )}
+
+            {selected && !data && !loadError && (
+              <div className="skeleton" role="status" aria-label="正在读取颜色">
+                <i />
+                <i />
+                <i />
+              </div>
+            )}
+            {selected && loadError && (
+              <div className="banner error">
+                <span>{loadError}</span>
+                <button className="btn sm" onClick={() => selectProduct(selected)}>
+                  重试
+                </button>
               </div>
             )}
 
             {data && (
               <>
-                <div className="product-header">
-                  {data.product.image && (
-                    // eslint-disable-next-line @next/next/no-img-element
-                    <img src={data.product.image} alt="" className="thumb xl" />
-                  )}
-                  <div className="titles">
-                    <h2>{data.product.title}</h2>
-                    <span className="handle">/{data.product.handle}</span>
-                  </div>
-                  {hasPending && (
-                    <button
-                      className="btn sm"
-                      onClick={refreshStatus}
-                      disabled={refreshing}
-                    >
-                      <IconRefresh />
-                      {refreshing ? "刷新中…" : "刷新状态"}
-                    </button>
-                  )}
-                </div>
-
                 {data.colors.length === 0 && (
-                  <div className="banner warning">
-                    未找到面料颜色。{data.swatchNote ?? ""} 商品页必须渲染{" "}
-                    <code>data-free-swatch-variants</code> JSON。
+                  <div className="banner warning" title={data.swatchNote ?? ""}>
+                    <span>
+                      {!data.product.onlineStoreUrl
+                        ? "这个商品还没有在网店上架，读不到它的颜色。上架后才能按颜色设置，现在只能设置默认视频。"
+                        : swatchFailed
+                          ? "暂时读不到这个商品的颜色，请稍后重试。现在只能设置默认视频。"
+                          : "这个商品页上没有面料颜色可选，只能设置默认视频。"}
+                    </span>
+                    {swatchFailed && (
+                      <button
+                        className="btn sm"
+                        onClick={() => selectProduct(data.product)}
+                      >
+                        重试
+                      </button>
+                    )}
                   </div>
                 )}
-
-                <VideoSection
-                  title="默认视频"
-                  note="当颜色没有专属视频时展示。"
-                  videos={
-                    data.videoMap.colors[DEFAULT_VIDEO_KEY]?.videos ?? []
-                  }
-                  state={upload[DEFAULT_VIDEO_KEY]}
-                  onPick={(files) =>
-                    uploadVideos(
-                      {
-                        variantId: null,
-                        publicTitle: DEFAULT_VIDEO_KEY,
-                        imageSrc: null,
-                      },
-                      files,
-                    )
-                  }
-                  onRemove={(fileId) => removeVideo(DEFAULT_VIDEO_KEY, fileId)}
-                  onReorder={(order) => reorderVideos(DEFAULT_VIDEO_KEY, order)}
-                />
 
                 {data.colors.length > 0 && (
-                  <div className="eyebrow-row">
-                    <h3 className="eyebrow">
-                      颜色
-                      <span className="count">{data.colors.length}</span>
-                    </h3>
-                  </div>
+                  <>
+                    <div className="color-tools">
+                      <p className="help">
+                        共 {data.colors.length} 个颜色，已设置 {doneCount} 个
+                      </p>
+                      {manyColors && (
+                        <>
+                          <label>
+                            <input
+                              type="checkbox"
+                              checked={unsetOnly}
+                              onChange={(e) => setUnsetOnly(e.target.checked)}
+                            />
+                            只看未设置
+                          </label>
+                          <input
+                            type="search"
+                            value={colorQuery}
+                            onChange={(e) => setColorQuery(e.target.value)}
+                            placeholder="搜索颜色"
+                            aria-label="搜索颜色"
+                          />
+                        </>
+                      )}
+                    </div>
+                    <nav
+                      className={"tabs" + (manyColors ? " many" : "")}
+                      aria-label="颜色"
+                    >
+                      {[DEFAULT_TAB, ...shownColors].map((c) => {
+                        const key = c.publicTitle;
+                        const m = idsOf(data, "media", key).length;
+                        const v = idsOf(data, "video", key).length;
+                        const busy =
+                          statusOf("media", key)?.busy || statusOf("video", key)?.busy;
+                        const summary = busy
+                          ? "正在处理…"
+                          : m + v === 0
+                            ? "未设置"
+                            : [m && `主图 ${m}`, v && `视频 ${v}`]
+                                .filter(Boolean)
+                                .join(" · ");
+                        return (
+                          <button
+                            key={key}
+                            className={
+                              "tab" +
+                              (key === color.publicTitle ? " active" : "") +
+                              (m + v === 0 ? " unset" : "")
+                            }
+                            aria-current={key === color.publicTitle}
+                            onClick={() => setTab(key)}
+                          >
+                            {c === DEFAULT_TAB ? null : c.imageSrc ? (
+                              // eslint-disable-next-line @next/next/no-img-element
+                              <img src={c.imageSrc} alt="" className="swatch-chip" />
+                            ) : (
+                              <span className="swatch-chip" aria-hidden />
+                            )}
+                            <span>
+                              <strong>{c === DEFAULT_TAB ? "默认视频" : key}</strong>
+                              <small>{summary}</small>
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </nav>
+                  </>
                 )}
 
-                <div className="colors">
-                  {data.colors.map((color) => (
-                    <div className="color-row" key={color.publicTitle}>
-                      <div className="color-head">
-                        {color.imageSrc ? (
-                          // eslint-disable-next-line @next/next/no-img-element
-                          <img src={color.imageSrc} alt="" className="swatch-chip" />
-                        ) : (
-                          <span className="thumb placeholder swatch-chip" />
-                        )}
-                        <strong>{color.publicTitle}</strong>
-                      </div>
-                      <MediaSection
-                        color={color.publicTitle}
-                        media={data.mediaMap.colors[color.publicTitle]?.media ?? []}
-                        state={mediaUpload[color.publicTitle]}
-                        productMedia={productMedia}
-                        onPick={(files) => uploadMedia(color.publicTitle, files)}
-                        onAddFromProduct={(item) =>
-                          addFromProduct(color.publicTitle, item)
-                        }
-                        onRemove={(id) => removeMedia(color.publicTitle, id)}
-                        onReorder={(order) => reorderMedia(color.publicTitle, order)}
-                      />
-                      <VideoSection
-                        title="实拍展示视频"
-                        videos={
-                          data.videoMap.colors[color.publicTitle]?.videos ?? []
-                        }
-                        state={upload[color.publicTitle]}
-                        onPick={(files) => uploadVideos(color, files)}
-                        onRemove={(fileId) =>
-                          removeVideo(color.publicTitle, fileId)
-                        }
-                        onReorder={(order) =>
-                          reorderVideos(color.publicTitle, order)
-                        }
-                      />
-                    </div>
-                  ))}
+                {data.colors.length > 0 && (
+                  <h3 className="current-color">{colorName}</h3>
+                )}
+                {/* Keyed so drag / confirm state never leaks between colors. */}
+                <div key={`${data.product.id}|${color.publicTitle}`}>
+                  {!isDefault && (
+                    <MediaStrip
+                      title="主图区"
+                      help="顾客选中这个颜色后，商品页主图区按这里的顺序展示。如果只放视频，后面会自动补上 alt 与颜色名相同的商品图。"
+                      emptyText="还没设置，现在展示商品自己的图片和视频。"
+                      items={media.map((m) => mediaToItem(m, productMedia ?? []))}
+                      state={statusOf("media")}
+                      acceptImages
+                      onUpload={(files) => uploadFiles("media", color, files)}
+                      onRemove={(id) => removeEntry("media", color.publicTitle, id)}
+                      onReorder={(ids) => reorder("media", color.publicTitle, ids)}
+                      onPreview={setPreview}
+                      actions={
+                        <>
+                          <button className="btn sm" onClick={() => setPicker("product")}>
+                            选商品图片和视频
+                          </button>
+                          <button className="btn sm" onClick={() => setPicker("media")}>
+                            选已上传的视频
+                          </button>
+                        </>
+                      }
+                    />
+                  )}
+                  <MediaStrip
+                    title={isDefault ? "默认视频" : "实拍小视频"}
+                    help={
+                      isDefault
+                        ? "没有单独设置实拍小视频的颜色，都会展示这里的视频。"
+                        : "顾客选中这个颜色后，商品页右侧展示的小视频。"
+                    }
+                    emptyText={
+                      isDefault
+                        ? "还没设置。"
+                        : defaultCount > 0
+                          ? `还没设置，现在展示默认视频（${defaultCount} 个）。`
+                          : "还没设置，也没有默认视频，现在不展示。"
+                    }
+                    items={videos.map(videoToItem)}
+                    state={statusOf("video")}
+                    onUpload={(files) => uploadFiles("video", color, files)}
+                    onRemove={(id) => removeEntry("video", color.publicTitle, id)}
+                    onReorder={(ids) => reorder("video", color.publicTitle, ids)}
+                    onPreview={setPreview}
+                    actions={
+                      <button className="btn sm" onClick={() => setPicker("video")}>
+                        选已上传的视频
+                      </button>
+                    }
+                  />
                 </div>
               </>
             )}
           </section>
         </div>
       </main>
-    </>
-  );
-}
 
-function VideoSection({
-  title,
-  note,
-  videos,
-  state,
-  onPick,
-  onRemove,
-  onReorder,
-}: {
-  title?: string;
-  note?: string;
-  videos: VideoEntry[];
-  state?: { busy: boolean; message: string };
-  onPick: (files: File[]) => void;
-  onRemove: (fileId: string) => void;
-  onReorder: (order: string[]) => void;
-}) {
-  const [dragId, setDragId] = useState<string | null>(null);
-  const draggable = videos.length > 1;
-
-  function handleDrop(targetId: string) {
-    if (!dragId || dragId === targetId) return;
-    const ids = videos.map((v) => v.fileId);
-    const from = ids.indexOf(dragId);
-    const to = ids.indexOf(targetId);
-    if (from < 0 || to < 0) return;
-    ids.splice(to, 0, ids.splice(from, 1)[0]);
-    onReorder(ids);
-    setDragId(null);
-  }
-
-  return (
-    <div className="color-sub">
-      <div className="sub-head">
-        {title && <strong>{title}</strong>}
-        <span className={"badge " + (videos.length ? "ok" : "empty")}>
-          {videos.length ? `${videos.length} 个视频` : "暂无视频"}
-        </span>
-      </div>
-      {note && <p className="muted small">{note}</p>}
-
-      <ul className="strip">
-        {videos.map((v, i) => (
-          <li
-            key={v.fileId}
-            className={"strip-item" + (dragId === v.fileId ? " dragging" : "")}
-            draggable={draggable}
-            onDragStart={() => setDragId(v.fileId)}
-            onDragOver={(e) => draggable && e.preventDefault()}
-            onDrop={() => handleDrop(v.fileId)}
-            onDragEnd={() => setDragId(null)}
-            title={v.filename}
-          >
-            <div className="strip-thumb">
-              {v.poster && (
-                // eslint-disable-next-line @next/next/no-img-element
-                <img src={v.poster} alt="" />
-              )}
-              <span className="order-chip">{i + 1}</span>
-              <span className={"status-dot " + statusClass(v.status)} />
-            </div>
-            <div className="strip-meta">
-              {v.url ? (
-                <a className="strip-name" href={v.url} target="_blank" rel="noreferrer">
-                  {v.filename}
-                </a>
-              ) : (
-                <span className="strip-name">{v.filename}</span>
-              )}
-              <span className={"status-label " + statusClass(v.status)}>
-                {statusText(v.status)}
-              </span>
-            </div>
-            {draggable && (
-              <span className="drag-handle" aria-hidden title="拖动排序">
-                ⠿
-              </span>
-            )}
-            <button
-              className="strip-remove"
-              aria-label={`删除 ${v.filename}`}
-              title="删除"
-              onClick={() => onRemove(v.fileId)}
-            >
-              <IconX />
-            </button>
-          </li>
-        ))}
-        <li className="strip-slot">
-          <UploadControl busy={state?.busy ?? false} onPick={onPick} />
-        </li>
-      </ul>
-
-      {(state?.busy || state?.message) && (
-        <p className={"upload-note" + (state?.busy ? "" : " error")}>
-          {state?.busy && <span className="spinner" aria-hidden />}
-          {state?.message}
-        </p>
+      {data && picker === "product" && (
+        <ProductMediaPicker
+          media={productMedia}
+          target={`${colorName} · 主图区`}
+          usedIds={new Set(media.map(mediaEntryId))}
+          state={statusOf("media")}
+          onPick={(item) => pickProductMedia(color, item)}
+          onClose={() => setPicker(null)}
+        />
       )}
-    </div>
-  );
-}
-
-function statusClass(status: string): string {
-  if (status === "READY") return "ok";
-  if (status === "FAILED") return "danger";
-  return "pending";
-}
-
-/** 中文状态文案（等宽小标签用）。 */
-function statusText(status: string): string {
-  if (status === "READY") return "已就绪";
-  if (status === "FAILED") return "失败";
-  return "处理中";
-}
-
-/** 媒体类型的中文文案。 */
-function mediaTypeText(type: string): string {
-  switch (type) {
-    case "image":
-      return "图片";
-    case "video":
-      return "视频";
-    case "external_video":
-      return "外部视频";
-    case "model":
-      return "3D 模型";
-    default:
-      return type;
-  }
-}
-
-/** Resolve the thumbnail for a media entry (uploads carry their own url,
- * product-media refs are looked up in the live product media list). */
-function mediaThumbUrl(m: MediaEntry, productMedia: ProductMediaItem[]): string | null {
-  if (m.kind === "upload") return m.type === "image" ? m.url : m.poster ?? null;
-  return productMedia.find((p) => p.id === m.mediaId)?.previewUrl ?? null;
-}
-
-function mediaLabel(m: MediaEntry, productMedia: ProductMediaItem[]): string {
-  if (m.kind === "upload") return m.filename;
-  const item = productMedia.find((p) => p.id === m.mediaId);
-  return item?.alt || `商品${mediaTypeText(m.type)}`;
-}
-
-function MediaSection({
-  color,
-  media,
-  state,
-  productMedia,
-  onPick,
-  onAddFromProduct,
-  onRemove,
-  onReorder,
-}: {
-  color: string;
-  media: MediaEntry[];
-  state?: { busy: boolean; message: string };
-  productMedia: ProductMediaItem[];
-  onPick: (files: File[]) => void;
-  onAddFromProduct: (item: ProductMediaItem) => void;
-  onRemove: (id: string) => void;
-  onReorder: (order: string[]) => void;
-}) {
-  const [dragId, setDragId] = useState<string | null>(null);
-  const [pickerOpen, setPickerOpen] = useState(false);
-  const draggable = media.length > 1;
-  const inColor = new Set(
-    media.filter((m) => m.kind === "product_media").map((m) => m.mediaId),
-  );
-  // The picker only offers what the theme overlay can render.
-  const pickable = productMedia.filter(
-    (p) => p.type === "image" || (p.type === "video" && p.status === "READY"),
-  );
-
-  function handleDrop(targetId: string) {
-    if (!dragId || dragId === targetId) return;
-    const ids = media.map(mediaEntryId);
-    const from = ids.indexOf(dragId);
-    const to = ids.indexOf(targetId);
-    if (from < 0 || to < 0) return;
-    ids.splice(to, 0, ids.splice(from, 1)[0]);
-    onReorder(ids);
-    setDragId(null);
-  }
-
-  return (
-    <div className="color-sub" data-color={color}>
-      <div className="sub-head">
-        <strong>主图区媒体</strong>
-        <span className={"badge " + (media.length ? "ok" : "empty")}>
-          {media.length ? `${media.length} 项媒体` : "商品默认"}
-        </span>
-      </div>
-      <p className="muted small">
-        选中该颜色时在主图区展示；未设置的颜色回退到商品自身的媒体。
-      </p>
-
-      <ul className="strip">
-        {media.map((m, i) => {
-          const thumb = mediaThumbUrl(m, productMedia);
-          return (
-            <li
-              key={mediaEntryId(m)}
-              className={"strip-item" + (dragId === mediaEntryId(m) ? " dragging" : "")}
-              draggable={draggable}
-              onDragStart={() => setDragId(mediaEntryId(m))}
-              onDragOver={(e) => draggable && e.preventDefault()}
-              onDrop={() => handleDrop(mediaEntryId(m))}
-              onDragEnd={() => setDragId(null)}
-              title={mediaLabel(m, productMedia)}
-            >
-              <div className="strip-thumb">
-                {thumb && (
-                  // eslint-disable-next-line @next/next/no-img-element
-                  <img src={thumb} alt="" />
-                )}
-                <span className="order-chip">{i + 1}</span>
-                {m.kind === "upload" && (
-                  <span className={"status-dot " + statusClass(m.status)} />
-                )}
-              </div>
-              <div className="strip-meta">
-                {m.kind === "upload" && m.url ? (
-                  <a className="strip-name" href={m.url} target="_blank" rel="noreferrer">
-                    {m.filename}
-                  </a>
-                ) : (
-                  <span className="strip-name">{mediaLabel(m, productMedia)}</span>
-                )}
-                <span className="status-label">
-                  {m.kind === "product_media"
-                    ? `商品${mediaTypeText(m.type)}`
-                    : mediaTypeText(m.type)}
-                </span>
-              </div>
-              {draggable && (
-                <span className="drag-handle" aria-hidden title="拖动排序">
-                  ⠿
-                </span>
-              )}
-              <button
-                className="strip-remove"
-                aria-label={`删除 ${mediaLabel(m, productMedia)}`}
-                title="删除"
-                onClick={() => onRemove(mediaEntryId(m))}
-              >
-                <IconX />
-              </button>
-            </li>
-          );
-        })}
-        <li className="strip-slot">
-          <UploadControl
-            busy={state?.busy ?? false}
-            accept="image/*,video/*"
-            label="拖入或点击上传图片/视频"
-            onPick={onPick}
-          />
-        </li>
-      </ul>
-
-      {(state?.busy || state?.message) && (
-        <p className={"upload-note" + (state?.busy ? "" : " error")}>
-          {state?.busy && <span className="spinner" aria-hidden />}
-          {state?.message}
-        </p>
+      {data && (picker === "media" || picker === "video") && (
+        <LibraryPicker
+          videos={library}
+          load={loadLibrary}
+          suggestion={data.product.title.split(/\s+/)[0] ?? ""}
+          target={
+            isDefault
+              ? "默认视频"
+              : `${colorName} · ${pickerKind === "media" ? "主图区" : "实拍小视频"}`
+          }
+          usedIds={new Set(idsOf(data, pickerKind, color.publicTitle))}
+          state={statusOf(pickerKind)}
+          onPick={(v) => pickLibrary(pickerKind, color, v)}
+          onClose={() => setPicker(null)}
+        />
       )}
-
-      <div className="media-actions">
-        <button className="btn ghost sm" onClick={() => setPickerOpen((o) => !o)}>
-          {pickerOpen ? "收起商品媒体" : "从商品媒体添加…"}
-        </button>
-      </div>
-
-      {pickerOpen && (
-        <div className="media-picker">
-          {pickable.length === 0 && (
-            <p className="muted small">没有可用的商品媒体。</p>
-          )}
-          {pickable.map((p) => {
-            const added = inColor.has(p.id);
-            return (
-              <button
-                key={p.id}
-                className={"media-tile" + (added ? " added" : "")}
-                disabled={added}
-                onClick={() => onAddFromProduct(p)}
-                title={p.alt || p.type}
-              >
-                {p.previewUrl ? (
-                  // eslint-disable-next-line @next/next/no-img-element
-                  <img src={p.previewUrl} alt="" />
-                ) : (
-                  <span className="thumb placeholder" />
-                )}
-                <span className="badge">{mediaTypeText(p.type)}</span>
-                <span className="muted small">{added ? "已添加" : "添加"}</span>
-              </button>
-            );
-          })}
+      {preview && (
+        <PreviewModal preview={preview} onClose={() => setPreview(null)} />
+      )}
+      {error && (
+        <div className="toast" role="alert">
+          <span>{error}</span>
+          <button className="icon-btn" aria-label="关闭提示" onClick={() => setError("")}>
+            <Icon name="close" />
+          </button>
         </div>
       )}
-    </div>
-  );
-}
-
-function UploadControl({
-  busy,
-  accept = "video/*",
-  label = "拖入或点击上传视频",
-  onPick,
-}: {
-  busy: boolean;
-  accept?: string;
-  label?: string;
-  onPick: (files: File[]) => void;
-}) {
-  const ref = useRef<HTMLInputElement>(null);
-  const [over, setOver] = useState(false);
-
-  // Element drags (reordering) carry no Files — don't flash the drop state for them.
-  function hasFiles(e: React.DragEvent) {
-    return e.dataTransfer.types.includes("Files");
-  }
-
-  return (
-    <>
-      <input
-        ref={ref}
-        type="file"
-        accept={accept}
-        multiple
-        hidden
-        tabIndex={-1}
-        onChange={(e) => {
-          const files = Array.from(e.target.files ?? []);
-          if (files.length) onPick(files);
-          e.target.value = "";
-        }}
-      />
-      <button
-        type="button"
-        className={"drop-tile" + (over ? " over" : "")}
-        disabled={busy}
-        onClick={() => ref.current?.click()}
-        onDragOver={(e) => {
-          if (!hasFiles(e)) return;
-          e.preventDefault();
-          setOver(true);
-        }}
-        onDragLeave={() => setOver(false)}
-        onDrop={(e) => {
-          if (!hasFiles(e)) return;
-          e.preventDefault();
-          setOver(false);
-          if (busy) return;
-          const files = Array.from(e.dataTransfer.files ?? []);
-          if (files.length) onPick(files);
-        }}
-      >
-        <span className="drop-plus" aria-hidden>
-          <svg
-            width="18"
-            height="18"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="2"
-            strokeLinecap="round"
-            aria-hidden
-          >
-            <path d="M12 5v14M5 12h14" />
-          </svg>
-        </span>
-        <span className="drop-hint">{busy ? "上传中…" : label}</span>
-      </button>
     </>
   );
 }

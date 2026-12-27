@@ -59,6 +59,7 @@ export async function GET(req: Request) {
         title: product.title,
         handle: product.handle,
         image: product.featuredMedia?.preview?.image?.url ?? null,
+        onlineStoreUrl: product.onlineStoreUrl,
       },
       colors: swatch.colors,
       swatchSource: swatch.source,

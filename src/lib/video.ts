@@ -184,6 +184,74 @@ export function pickVideoUrls(sources: VideoSource[]): { hdUrl: string; sdUrl: s
   return { hdUrl: hd.url, sdUrl: mp4s[0].url };
 }
 
+/** A Video already in Shopify Files, offered for reuse instead of re-uploading. */
+export interface LibraryVideo {
+  id: string;
+  filename: string;
+  status: string;
+  createdAt: string;
+  poster: string;
+  /** Smallest mp4, for previewing. */
+  url: string;
+  /** Milliseconds; null while transcoding. */
+  duration: number | null;
+  /** Bytes of the uploaded original; null while transcoding. */
+  fileSize: number | null;
+}
+
+/** List every usable Video in Shopify Files, newest first. */
+export async function listLibraryVideos(): Promise<LibraryVideo[]> {
+  const videos: LibraryVideo[] = [];
+  let cursor: string | null = null;
+  do {
+    const data: {
+      files: {
+        pageInfo: { hasNextPage: boolean; endCursor: string | null };
+        nodes: {
+          id?: string;
+          filename: string;
+          fileStatus: string;
+          createdAt: string;
+          duration: number | null;
+          originalSource: { fileSize: number | null } | null;
+          sources: VideoSource[];
+          preview: { image: { url: string } | null } | null;
+        }[];
+      };
+    } = await adminGraphql(
+      `query LibraryVideos($cursor: String) {
+        files(first: 100, after: $cursor, query: "media_type:VIDEO", sortKey: CREATED_AT, reverse: true) {
+          pageInfo { hasNextPage endCursor }
+          nodes {
+            ... on Video {
+              id filename fileStatus createdAt duration
+              originalSource { fileSize }
+              sources { url format height }
+              preview { image { url } }
+            }
+          }
+        }
+      }`,
+      { cursor },
+    );
+    for (const n of data.files.nodes) {
+      if (!n.id || n.fileStatus === "FAILED") continue;
+      videos.push({
+        id: n.id,
+        filename: n.filename,
+        status: n.fileStatus,
+        createdAt: n.createdAt,
+        poster: n.preview?.image?.url ?? "",
+        url: pickVideoUrls(n.sources ?? []).sdUrl,
+        duration: n.duration,
+        fileSize: n.originalSource?.fileSize ?? null,
+      });
+    }
+    cursor = data.files.pageInfo.hasNextPage ? data.files.pageInfo.endCursor : null;
+  } while (cursor);
+  return videos;
+}
+
 /** Query a Video file node for its status + HD/SD mp4 urls + poster. */
 export async function getVideoFileStatus(
   fileId: string,

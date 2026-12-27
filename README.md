@@ -76,6 +76,34 @@ Shopify transcodes videos asynchronously, so a freshly uploaded video shows as
 `PROCESSING` until you click **Refresh status** (which fills in the playable
 CDN URL).
 
+### Reusing videos that are already uploaded
+
+Shopify plans cap the number of videos (1000 on the current plan), so the tool
+avoids creating a second copy of the same video:
+
+- **Pick from the library** — "从已上传视频选择…" lists every video in Shopify
+  Files (`GET /api/video-library`), searchable by filename.
+- **Automatic reuse** — before uploading, the browser looks for a video with the
+  same byte size and the same duration (±0.5 s; size alone when a duration is
+  unknown). On a match it sends the existing `fileId` to the register route
+  instead of uploading. If that file has been deleted (404), it uploads normally.
+
+One file may therefore be referenced by many colors and products. Removing a
+video in this tool only drops that color's reference and never deletes the file.
+**Deleting a file in Shopify admin breaks every place that uses it.**
+
+### Working in the tool
+
+- Colors are tabs, each showing what is set; the first tab is the default video
+  list (`__default__`). The open product is kept in the URL (`?product=<id>`).
+- Every change is saved immediately and is live on the storefront. Removing an
+  item asks for confirmation first.
+- Saves are sent one at a time: each one rewrites a whole metafield, so parallel
+  saves could drop each other's changes. This only covers one browser tab — two
+  people editing the same product at once can still overwrite each other.
+- Interface code: `src/app/config-tool.tsx` (state and saving) and
+  `src/app/config-parts.tsx` (lists, pickers, dialogs).
+
 ## The metafield it writes — `custom.color_videos` (type `json`)
 
 ```json
